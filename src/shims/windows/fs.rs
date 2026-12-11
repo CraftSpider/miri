@@ -8,6 +8,7 @@ use rustc_target::spec::Os;
 
 use crate::helpers::Flags;
 use crate::shims::files::{DirHandle, FileHandle, open_file_or_dir};
+use crate::shims::windows::foreign_items::win_get_full_path_name;
 use crate::shims::windows::handle::{EvalContextExt as _, Handle};
 use crate::*;
 
@@ -91,19 +92,35 @@ impl FileAttributes {
     }
 }
 
-impl<'tcx> EvalContextExt<'tcx> for crate::MiriInterpCx<'tcx> {}
+impl<'tcx> EvalContextExt<'tcx> for MiriInterpCx<'tcx> {}
 #[allow(non_snake_case)]
-pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
+pub trait EvalContextExt<'tcx>: MiriInterpCxExt<'tcx> {
+    declare_shim! {
+        name: CreateFileW,
+        sig: extern "system" fn(
+            *_,
+            u32,
+            u32,
+            *_,
+            u32,
+            u32,
+            winapi::HANDLE,
+        ) -> winapi::HANDLE,
+    }
     fn CreateFileW(
         &mut self,
-        file_name: &OpTy<'tcx>,            // LPCWSTR
-        desired_access: &OpTy<'tcx>,       // DWORD
-        share_mode: &OpTy<'tcx>,           // DWORD
-        security_attributes: &OpTy<'tcx>,  // LPSECURITY_ATTRIBUTES
-        creation_disposition: &OpTy<'tcx>, // DWORD
-        flags_and_attributes: &OpTy<'tcx>, // DWORD
-        template_file: &OpTy<'tcx>,        // HANDLE
-    ) -> InterpResult<'tcx, Handle> {
+        // LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE
+        [
+            file_name,
+            desired_access,
+            share_mode,
+            security_attributes,
+            creation_disposition,
+            flags_and_attributes,
+            template_file,
+        ]: [&OpTy<'tcx>; 7],
+        dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
         // ^ Returns HANDLE
         use CreationDisposition::*;
 
@@ -247,7 +264,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             }
 
             // Let's see what we get when we open this!
-            return match open_file_or_dir(None, &file_name, &options) {
+            let result = match open_file_or_dir(None, &file_name, &options) {
                 Err(err) => {
                     let kind = err.kind();
                     if exists_already && kind == io::ErrorKind::NotFound {
@@ -266,13 +283,14 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                     } else {
                         ecx.set_last_error(err)?;
                     }
-                    return interp_ok(Handle::Invalid);
+                    Handle::Invalid
                 }
                 Ok((Either::Right(dir), _file_type)) => {
                     // BACKUP_SEMANTICS is how Windows calls the act of opening a directory handle.
                     if !attributes.contains(FileAttributes::BACKUP_SEMANTICS) {
                         ecx.set_last_error(IoError::WindowsError("ERROR_ACCESS_DENIED"))?;
-                        return interp_ok(Handle::Invalid);
+                        ecx.write_scalar(Handle::Invalid.to_scalar(ecx), dest)?;
+                        return interp_ok(());
                     }
                     // We excluded this above.
                     if matches!(creation_disposition, CreateAlways | OpenAlways) {
@@ -282,7 +300,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                     let Some(fd_num) = ecx.machine.fds.insert_new(DirHandle { dir }) else {
                         throw_unsup_format!("we ran out of FD numbers")
                     };
-                    interp_ok(Handle::File(fd_num))
+                    Handle::File(fd_num)
                 }
                 Ok((Either::Left(file), file_type)) => {
                     // CreateAlways | OpenAlways update the status code even on success.
@@ -299,17 +317,27 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                     }) else {
                         throw_unsup_format!("we ran out of FD numbers")
                     };
-                    interp_ok(Handle::File(fd_num))
+                    Handle::File(fd_num)
                 }
             };
+            ecx.write_scalar(result.to_scalar(ecx), dest)?;
+            return interp_ok(());
         }
     }
 
+    declare_shim! {
+        name: GetFileInformationByHandle,
+        sig: extern "system" fn(
+            winapi::HANDLE,
+            *winapi::BY_HANDLE_FILE_INFORMATION,
+        ) -> winapi::BOOL,
+    }
     fn GetFileInformationByHandle(
         &mut self,
-        file: &OpTy<'tcx>,             // HANDLE
-        file_information: &OpTy<'tcx>, // LPBY_HANDLE_FILE_INFORMATION
-    ) -> InterpResult<'tcx, Scalar> {
+        // HANDLE, LPBY_HANDLE_FILE_INFORMATION
+        [file, file_information]: [&OpTy<'tcx>; 2],
+        dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
         // ^ Returns BOOL (i32 on Windows)
         let ecx = self.eval_context_mut();
         ecx.assert_target_os(Os::Windows, "GetFileInformationByHandle");
@@ -328,7 +356,8 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             Either::Left(Ok(meta)) => meta,
             Either::Left(Err(e)) => {
                 ecx.set_last_error(e)?;
-                return interp_ok(ecx.eval_windows("c", "FALSE"));
+                ecx.write_scalar(ecx.eval_windows("c", "FALSE"), dest)?;
+                return interp_ok(());
             }
             Either::Right(_mode) =>
                 throw_unsup_format!(
@@ -373,16 +402,25 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             &file_information,
         )?;
 
-        interp_ok(ecx.eval_windows("c", "TRUE"))
+        ecx.write_scalar(ecx.eval_windows("c", "TRUE"), dest)?;
+        interp_ok(())
     }
 
+    declare_shim! {
+        name: SetFileInformationByHandle,
+        sig: extern "system" fn(
+            winapi::HANDLE,
+            winapi::FILE_INFO_BY_HANDLE_CLASS,
+            *_,
+            u32,
+        ) -> winapi::BOOL
+    }
     fn SetFileInformationByHandle(
         &mut self,
-        file: &OpTy<'tcx>,             // HANDLE
-        class: &OpTy<'tcx>,            // FILE_INFO_BY_HANDLE_CLASS
-        file_information: &OpTy<'tcx>, // LPVOID
-        buffer_size: &OpTy<'tcx>,      // DWORD
-    ) -> InterpResult<'tcx, Scalar> {
+        // HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD
+        [file, class, file_information, buffer_size]: [&OpTy<'tcx>; 4],
+        dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
         // ^ Returns BOOL (i32 on Windows)
         let ecx = self.eval_context_mut();
         ecx.assert_target_os(Os::Windows, "SetFileInformationByHandle");
@@ -408,16 +446,16 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             )
         })?;
 
-        if class == ecx.eval_windows_u32("c", "FileEndOfFileInfo") {
+        let result = if class == ecx.eval_windows_u32("c", "FileEndOfFileInfo") {
             let place =
                 ecx.ptr_to_mplace(file_information, ecx.windows_ty_layout("FILE_END_OF_FILE_INFO"));
             let new_len =
                 ecx.read_scalar(&ecx.project_field_named(&place, "EndOfFile")?)?.to_i64()?;
             match file.file.set_len(new_len.try_into().unwrap()) {
-                Ok(_) => interp_ok(ecx.eval_windows("c", "TRUE")),
+                Ok(_) => ecx.eval_windows("c", "TRUE"),
                 Err(e) => {
                     ecx.set_last_error(e)?;
-                    interp_ok(ecx.eval_windows("c", "FALSE"))
+                    ecx.eval_windows("c", "FALSE")
                 }
             }
         } else if class == ecx.eval_windows_u32("c", "FileAllocationInfo") {
@@ -440,32 +478,41 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 Ok(l) => l,
                 Err(e) => {
                     ecx.set_last_error(e)?;
-                    return interp_ok(ecx.eval_windows("c", "FALSE"));
+                    ecx.write_scalar(ecx.eval_windows("c", "FALSE"), dest)?;
+                    return interp_ok(());
                 }
             };
             if new_alloc_size < old_len {
                 match file.file.set_len(new_alloc_size) {
-                    Ok(_) => interp_ok(ecx.eval_windows("c", "TRUE")),
+                    Ok(_) => ecx.eval_windows("c", "TRUE"),
                     Err(e) => {
                         ecx.set_last_error(e)?;
-                        interp_ok(ecx.eval_windows("c", "FALSE"))
+                        ecx.eval_windows("c", "FALSE")
                     }
                 }
             } else {
-                interp_ok(ecx.eval_windows("c", "TRUE"))
+                ecx.eval_windows("c", "TRUE")
             }
         } else {
             throw_unsup_format!(
                 "SetFileInformationByHandle: Unsupported `FileInformationClass` value {}",
                 class
             )
-        }
+        };
+        ecx.write_scalar(result, dest)?;
+        interp_ok(())
     }
 
+    declare_shim! {
+        name: FlushFileBuffers,
+        sig: extern "system" fn(winapi::HANDLE) -> winapi::BOOL,
+    }
     fn FlushFileBuffers(
         &mut self,
-        file: &OpTy<'tcx>, // HANDLE
-    ) -> InterpResult<'tcx, Scalar> {
+        // HANDLE
+        [file]: [&OpTy<'tcx>; 1],
+        dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
         // ^ returns BOOL (i32 on Windows)
         let ecx = self.eval_context_mut();
         ecx.assert_target_os(Os::Windows, "FlushFileBuffers");
@@ -483,24 +530,30 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
         if !file.writable {
             ecx.set_last_error(IoError::WindowsError("ERROR_ACCESS_DENIED"))?;
-            return interp_ok(ecx.eval_windows("c", "FALSE"));
+            ecx.write_scalar(ecx.eval_windows("c", "FALSE"), dest)?;
+            return interp_ok(());
         }
 
-        match file.file.sync_all() {
-            Ok(_) => interp_ok(ecx.eval_windows("c", "TRUE")),
+        let result = match file.file.sync_all() {
+            Ok(_) => ecx.eval_windows("c", "TRUE"),
             Err(e) => {
                 ecx.set_last_error(e)?;
-                interp_ok(ecx.eval_windows("c", "FALSE"))
+                ecx.eval_windows("c", "FALSE")
             }
-        }
+        };
+        ecx.write_scalar(result, dest)?;
+        interp_ok(())
     }
 
+    declare_shim! {
+        name: MoveFileExW,
+        sig: extern "system" fn(*_, *_, u32) -> winapi::BOOL,
+    }
     fn MoveFileExW(
         &mut self,
-        existing_name: &OpTy<'tcx>,
-        new_name: &OpTy<'tcx>,
-        flags: &OpTy<'tcx>,
-    ) -> InterpResult<'tcx, Scalar> {
+        [existing_name, new_name, flags]: [&OpTy<'tcx>; 3],
+        dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
         let ecx = self.eval_context_mut();
 
         let existing_name = ecx.read_path_from_wide_str(ecx.read_pointer(existing_name)?)?;
@@ -516,47 +569,64 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             throw_unsup_format!("MoveFileExW: Unsupported `dwFlags` value {}", flags);
         }
 
-        match std::fs::rename(existing_name, new_name) {
-            Ok(_) => interp_ok(ecx.eval_windows("c", "TRUE")),
+        let result = match fs::rename(existing_name, new_name) {
+            Ok(_) => ecx.eval_windows("c", "TRUE"),
             Err(e) => {
                 ecx.set_last_error(e)?;
-                interp_ok(ecx.eval_windows("c", "FALSE"))
+                ecx.eval_windows("c", "FALSE")
             }
-        }
+        };
+        ecx.write_scalar(result, dest)?;
+        interp_ok(())
     }
 
+    declare_shim! {
+        name: DeleteFileW,
+        sig: extern "system" fn(*_) -> winapi::BOOL,
+    }
     fn DeleteFileW(
         &mut self,
-        file_name: &OpTy<'tcx>, // LPCWSTR
-    ) -> InterpResult<'tcx, Scalar> {
-        // ^ Returns BOOL (i32 on Windows)
+        // LPCWSTR
+        [file_name]: [&OpTy<'tcx>; 1],
+        dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
         let ecx = self.eval_context_mut();
         ecx.assert_target_os(Os::Windows, "DeleteFileW");
         ecx.check_no_isolation("`DeleteFileW`")?;
 
         let file_name = ecx.read_path_from_wide_str(ecx.read_pointer(file_name)?)?;
-        match std::fs::remove_file(file_name) {
-            Ok(_) => interp_ok(ecx.eval_windows("c", "TRUE")),
+        let result = match fs::remove_file(file_name) {
+            Ok(_) => ecx.eval_windows("c", "TRUE"),
             Err(e) => {
                 ecx.set_last_error(e)?;
-                interp_ok(ecx.eval_windows("c", "FALSE"))
+                ecx.eval_windows("c", "FALSE")
             }
-        }
+        };
+        ecx.write_scalar(result, dest)?;
+        interp_ok(())
     }
 
+    declare_shim! {
+        name: NtWriteFile,
+        sig: extern "system" fn(
+            winapi::HANDLE,
+            winapi::HANDLE,
+            *_,
+            *_,
+            *winapi::IO_STATUS_BLOCK,
+            *_,
+            u32,
+            *_,
+            *_,
+        ) -> i32
+    }
     fn NtWriteFile(
         &mut self,
-        handle: &OpTy<'tcx>,          // HANDLE
-        event: &OpTy<'tcx>,           // HANDLE
-        apc_routine: &OpTy<'tcx>,     // PIO_APC_ROUTINE
-        apc_ctx: &OpTy<'tcx>,         // PVOID
-        io_status_block: &OpTy<'tcx>, // PIO_STATUS_BLOCK
-        buf: &OpTy<'tcx>,             // PVOID
-        n: &OpTy<'tcx>,               // ULONG
-        byte_offset: &OpTy<'tcx>,     // PLARGE_INTEGER
-        key: &OpTy<'tcx>,             // PULONG
-        dest: &MPlaceTy<'tcx>,        // return type: NTSTATUS
-    ) -> InterpResult<'tcx, ()> {
+        // HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG
+        [handle, event, apc_routine, apc_ctx, io_status_block, buf, n, byte_offset, key]: [&OpTy<'tcx>;
+            9],
+        dest: &MPlaceTy<'tcx>, // return type: NTSTATUS
+    ) -> InterpResult<'tcx> {
         let ecx = self.eval_context_mut();
 
         let handle = ecx.read_handle(handle, "NtWriteFile")?;
@@ -648,19 +718,27 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         interp_ok(())
     }
 
+    declare_shim! {
+        name: NtReadFile,
+        sig: extern "system" fn(
+            winapi::HANDLE,
+            winapi::HANDLE,
+            *_,
+            *_,
+            *winapi::IO_STATUS_BLOCK,
+            *_,
+            u32,
+            *_,
+            *_,
+        ) -> i32
+    }
     fn NtReadFile(
         &mut self,
-        handle: &OpTy<'tcx>,          // HANDLE
-        event: &OpTy<'tcx>,           // HANDLE
-        apc_routine: &OpTy<'tcx>,     // PIO_APC_ROUTINE
-        apc_ctx: &OpTy<'tcx>,         // PVOID
-        io_status_block: &OpTy<'tcx>, // PIO_STATUS_BLOCK
-        buf: &OpTy<'tcx>,             // PVOID
-        n: &OpTy<'tcx>,               // ULONG
-        byte_offset: &OpTy<'tcx>,     // PLARGE_INTEGER
-        key: &OpTy<'tcx>,             // PULONG
-        dest: &MPlaceTy<'tcx>,        // return type: NTSTATUS
-    ) -> InterpResult<'tcx, ()> {
+        // HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG
+        [handle, event, apc_routine, apc_ctx, io_status_block, buf, n, byte_offset, key]: [&OpTy<'tcx>;
+            9],
+        dest: &MPlaceTy<'tcx>, // return type: NTSTATUS
+    ) -> InterpResult<'tcx> {
         let ecx = self.eval_context_mut();
 
         let handle = ecx.read_handle(handle, "NtReadFile")?;
@@ -747,13 +825,17 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         interp_ok(())
     }
 
+    declare_shim! {
+        name: SetFilePointerEx,
+        // i64 is actually a LARGE_INTEGER union of {u32, i32} and {i64}
+        sig: extern "system" fn(winapi::HANDLE, i64, *i64, u32) -> winapi::BOOL,
+    }
     fn SetFilePointerEx(
         &mut self,
-        file: &OpTy<'tcx>,         // HANDLE
-        dist_to_move: &OpTy<'tcx>, // LARGE_INTEGER
-        new_fp: &OpTy<'tcx>,       // PLARGE_INTEGER
-        move_method: &OpTy<'tcx>,  // DWORD
-    ) -> InterpResult<'tcx, Scalar> {
+        // HANDLE, LARGE_INTEGER, PLARGE_INTEGER, DWORD
+        [file, dist_to_move, new_fp, move_method]: [&OpTy<'tcx>; 4],
+        dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
         // ^ Returns BOOL (i32 on Windows)
         let ecx = self.eval_context_mut();
 
@@ -782,7 +864,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             throw_unsup_format!("Invalid move method: {move_method}")
         };
 
-        match desc.seek(ecx.machine.communicate(), seek)? {
+        let result = match desc.seek(ecx.machine.communicate(), seek)? {
             Ok(n) => {
                 if !ecx.ptr_is_null(new_fp_ptr)? {
                     ecx.write_scalar(
@@ -790,13 +872,57 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                         &ecx.deref_pointer(new_fp)?,
                     )?;
                 }
-                interp_ok(ecx.eval_windows("c", "TRUE"))
+                ecx.eval_windows("c", "TRUE")
             }
             Err(e) => {
                 ecx.set_last_error(e)?;
-                interp_ok(ecx.eval_windows("c", "FALSE"))
+                ecx.eval_windows("c", "FALSE")
             }
+        };
+        ecx.write_scalar(result, dest)?;
+        interp_ok(())
+    }
+
+    declare_shim! {
+        name: GetFullPathNameW,
+        sig: extern "system" fn(*_, u32, *_, *_) -> u32,
+    }
+    fn GetFullPathNameW(
+        &mut self,
+        //
+        [filename, size, buffer, filepart]: [&OpTy<'tcx>; 4],
+        dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
+        let ecx = self.eval_context_mut();
+
+        ecx.check_no_isolation("`GetFullPathNameW`")?;
+
+        let filename = ecx.read_pointer(filename)?;
+        let size = ecx.read_scalar(size)?.to_u32()?;
+        let buffer = ecx.read_pointer(buffer)?;
+        let filepart = ecx.read_pointer(filepart)?;
+
+        if !ecx.ptr_is_null(filepart)? {
+            throw_unsup_format!("GetFullPathNameW: non-null `lpFilePart` is not supported");
         }
+
+        let filename = ecx.read_path_from_wide_str(filename)?;
+        let result =
+            match win_get_full_path_name(&filename)? {
+                Err(err) => {
+                    ecx.set_last_error(err)?;
+                    Scalar::from_u32(0) // return zero upon failure
+                }
+                Ok(abs_filename) => {
+                    Scalar::from_u32(helpers::windows_check_buffer_size(
+                        ecx.write_path_to_wide_str(&abs_filename, buffer, size.into())?,
+                    ))
+                    // This can in fact return 0. It is up to the caller to set last_error to 0
+                    // beforehand and check it afterwards to exclude that case.
+                }
+            };
+        ecx.write_scalar(result, dest)?;
+        interp_ok(())
     }
 }
 
