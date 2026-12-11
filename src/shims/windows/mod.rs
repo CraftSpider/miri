@@ -1,5 +1,6 @@
 pub mod foreign_items;
 
+mod alloc;
 mod env;
 mod fs;
 mod handle;
@@ -7,6 +8,7 @@ mod sync;
 mod thread;
 
 // All the Windows-specific extension traits
+pub use self::alloc::EvalContextExt as _;
 pub use self::env::{EvalContextExt as _, WindowsEnvVars};
 pub use self::fs::EvalContextExt as _;
 pub use self::handle::EvalContextExt as _;

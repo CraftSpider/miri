@@ -2,8 +2,6 @@ use std::ffi::OsStr;
 use std::path::{self, Path, PathBuf};
 use std::{io, iter, str};
 
-use rustc_abi::{Align, Size};
-use rustc_ast::Mutability;
 use rustc_middle::ty::Ty;
 use rustc_span::Symbol;
 use rustc_target::callconv::FnAbi;
@@ -150,88 +148,6 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         // BOOL = i32
         // BOOLEAN = u8
         match link_name.as_str() {
-            // Allocation
-            "HeapAlloc" => {
-                // FIXME: This does not have a direct test (#3179).
-                let [handle, flags, size] = &ecx.check_shim_sig(
-                    shim_sig!(extern "system" fn(winapi::HANDLE, u32, usize) -> *_),
-                    (link_name, abi, args),
-                )?;
-                ecx.read_target_isize(handle)?;
-                let flags = ecx.read_scalar(flags)?.to_u32()?;
-                let size = ecx.read_target_usize(size)?;
-                const HEAP_ZERO_MEMORY: u32 = 0x00000008;
-                let init = if (flags & HEAP_ZERO_MEMORY) == HEAP_ZERO_MEMORY {
-                    AllocInit::Zero
-                } else {
-                    AllocInit::Uninit
-                };
-                // Alignment is twice the pointer size.
-                // Source: <https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapalloc>
-                let align = ecx.tcx.pointer_size().bytes().strict_mul(2);
-                let ptr = ecx.allocate_ptr(
-                    Size::from_bytes(size),
-                    Align::from_bytes(align).unwrap(),
-                    MiriMemoryKind::WinHeap.into(),
-                    init,
-                    Mutability::Mut,
-                )?;
-                ecx.write_pointer(ptr, dest)?;
-            }
-            "HeapFree" => {
-                // FIXME: This does not have a direct test (#3179).
-                let [handle, flags, ptr] = &ecx.check_shim_sig(
-                    shim_sig!(extern "system" fn(winapi::HANDLE, u32, *_) -> winapi::BOOL),
-                    (link_name, abi, args),
-                )?;
-                ecx.read_target_isize(handle)?;
-                ecx.read_scalar(flags)?.to_u32()?;
-                let ptr = ecx.read_pointer(ptr)?;
-                // "This pointer can be NULL." It doesn't say what happens then, but presumably nothing.
-                // (https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapfree)
-                if !ecx.ptr_is_null(ptr)? {
-                    ecx.deallocate_ptr(ptr, None, MiriMemoryKind::WinHeap.into())?;
-                }
-                ecx.write_scalar(Scalar::from_i32(1), dest)?;
-            }
-            "HeapReAlloc" => {
-                // FIXME: This does not have a direct test (#3179).
-                let [handle, flags, old_ptr, size] = &ecx.check_shim_sig(
-                    shim_sig!(extern "system" fn(winapi::HANDLE, u32, *_, usize) -> *_),
-                    (link_name, abi, args),
-                )?;
-                ecx.read_target_isize(handle)?;
-                ecx.read_scalar(flags)?.to_u32()?;
-                let old_ptr = ecx.read_pointer(old_ptr)?;
-                let size = ecx.read_target_usize(size)?;
-                let align = ecx.tcx.pointer_size().bytes().strict_mul(2); // same as above
-                // The docs say that `old_ptr` must come from an earlier HeapAlloc or HeapReAlloc,
-                // so unlike C `realloc` we do *not* allow a NULL here.
-                // (https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heaprealloc)
-                let new_ptr = ecx.reallocate_ptr(
-                    old_ptr,
-                    None,
-                    Size::from_bytes(size),
-                    Align::from_bytes(align).unwrap(),
-                    MiriMemoryKind::WinHeap.into(),
-                    AllocInit::Uninit,
-                )?;
-                ecx.write_pointer(new_ptr, dest)?;
-            }
-            "LocalFree" => {
-                let [ptr] = &ecx.check_shim_sig(
-                    shim_sig!(extern "system" fn(winapi::HLOCAL) -> winapi::HLOCAL),
-                    (link_name, abi, args),
-                )?;
-                let ptr = ecx.read_pointer(ptr)?;
-                // "If the hMem parameter is NULL, LocalFree ignores the parameter and returns NULL."
-                // (https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-localfree)
-                if !ecx.ptr_is_null(ptr)? {
-                    ecx.deallocate_ptr(ptr, None, MiriMemoryKind::WinLocal.into())?;
-                }
-                ecx.write_int(0, dest)?;
-            }
-
             // errno
             "SetLastError" => {
                 let [error] = &ecx.check_shim_sig(
@@ -984,6 +900,12 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     }
 
     fn register_shims(tcx: TyCtxt<'tcx>, shims: &mut ShimTable<'tcx>) {
+        // alloc.rs shims
+        MiriInterpCx::register_HeapAlloc(tcx, shims);
+        MiriInterpCx::register_HeapFree(tcx, shims);
+        MiriInterpCx::register_HeapReAlloc(tcx, shims);
+        MiriInterpCx::register_LocalFree(tcx, shims);
+
         // env.rs shims
         MiriInterpCx::register_GetEnvironmentVariableW(tcx, shims);
         MiriInterpCx::register_SetEnvironmentVariableW(tcx, shims);
